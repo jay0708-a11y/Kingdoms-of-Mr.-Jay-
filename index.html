@@ -2142,7 +2142,7 @@ function seedDemo(){
   D.cbossId='b1';D.cbossHP=380;D.bosses={b4:{hp:0}};
   D.weekXP={Aria:85,Brom:62,Celeste:110,Darin:42,Elara:97};
   D.streak=1;D.lastLogin=getTodayKey();
-  if(!D.event)genEvent(getWkKey());sv(D);
+  if(!D.event)genEvent(getWkKey());svLocal(D); // demo data stays on this device; never pushed to the class cloud
 }
 
 // ═══════════════════════════════════════
@@ -2182,14 +2182,36 @@ try{
   const db  = getFirestore(app);
   const ref = doc(db, 'kingdoms', 'main');   // one shared document for the class
   let lastJSON = null;                         // guards against echoing our own writes
+  let cloudLoaded = false;                     // true once the cloud has answered at least once
+  let dirty = false;                           // this device has changes the cloud may not have yet
+  let latestState = null;                      // most recent state we want in the cloud
+  let retryTimer = null;
 
-  // Push the whole shared state up to the cloud (called by sv()).
+  // Write the whole shared state to the cloud. If the write fails, retry until it lands.
+  function pushToCloud(state){
+    const json = JSON.stringify(state);
+    if(json === lastJSON){ dirty = false; return; }   // nothing new to send
+    lastJSON = json;
+    latestState = state;
+    setDoc(ref, { data: json, ts: Date.now() })
+      .then(()=>{ if(lastJSON === json) dirty = false; })
+      .catch(e=>{
+        console.warn('cloud save failed, will retry', e);
+        lastJSON = null;                       // allow the retry to go through
+        dirty = true;
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(()=>pushToCloud(latestState), 5000);
+        if(window.toast) window.toast('⚠️ Could not save to the class cloud. Retrying…','d');
+      });
+  }
+
+  // Called by sv() on every change made on this device.
   window.__cloudSave = function(state){
     try{
-      const json = JSON.stringify(state);
-      if(json === lastJSON) return;            // nothing actually changed
-      lastJSON = json;
-      setDoc(ref, { data: json, ts: Date.now() }).catch(e=>console.warn('cloud save failed', e));
+      dirty = true;
+      if(!cloudLoaded){ latestState = state; return; }  // don't write until we've read the class data,
+                                                        // or a stale device could overwrite everyone else's heroes
+      pushToCloud(state);
     }catch(e){ console.warn('cloud save error', e); }
   };
 
@@ -2197,16 +2219,35 @@ try{
   onSnapshot(ref, (snap)=>{
     if(!snap.exists()){
       // Empty cloud: seed it with whatever this device currently has.
-      if(window.__getCloudState) window.__cloudSave(window.__getCloudState());
+      cloudLoaded = true;
+      if(window.__getCloudState) pushToCloud(window.__getCloudState());
       return;
     }
     const d = snap.data();
-    if(!d || !d.data) return;
-    if(d.data === lastJSON) return;            // this is our own change coming back
+    if(!d || !d.data){ cloudLoaded = true; return; }
+    if(d.data === lastJSON){ cloudLoaded = true; return; }  // our own change coming back
+    let remote;
+    try{ remote = JSON.parse(d.data); }
+    catch(e){ console.warn('cloud data unreadable', e); return; }
+
+    // Heroes this device enrolled before the cloud answered would be wiped by the cloud copy.
+    // Keep them: add any local hero the cloud doesn't have yet.
+    const keepLocal = !cloudLoaded && dirty && !!window.__getCloudState;
+    cloudLoaded = true;
     lastJSON = d.data;
-    try{ if(window.applyCloudState) window.applyCloudState(JSON.parse(d.data)); }
+    if(keepLocal){
+      const local = window.__getCloudState();
+      remote.students = remote.students || [];
+      const have = new Set(remote.students.map(s=>s.name));
+      (local.students||[]).forEach(s=>{ if(!have.has(s.name)) remote.students.push(s); });
+    }
+    try{ if(window.applyCloudState) window.applyCloudState(remote); }
     catch(e){ console.warn('apply cloud state failed', e); }
-  }, (err)=>{ console.warn('cloud listener error', err); });
+    if(keepLocal) pushToCloud(window.__getCloudState());   // send the merged result back up
+  }, (err)=>{
+    console.warn('cloud listener error', err);
+    if(window.toast) window.toast('⚠️ Class cloud is offline. Changes are saved on this device only.','d');
+  });
 
   window.__cloudReady = true;
   console.log('[Kingdoms] Cloud sync connected.');
